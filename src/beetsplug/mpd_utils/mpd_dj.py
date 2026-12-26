@@ -6,21 +6,18 @@ import os
 from collections.abc import Iterator
 from optparse import Values
 
-import beets
 from beets.dbcore import Results
 from beets.dbcore.query import PathQuery
 from beets.dbcore.sort import Sort
-from beets.exceptions import UserError
 from beets.library import Album, Item, Library
-from beets.plugins import BeetsPlugin
 from beets.ui import Subcommand, decargs
-from confuse import Subview
 from mpd.asyncio import MPDClient
 
+from .base import BaseMPDPlugin
 from .utils import debounce
 
 
-class MPDDjPlugin(BeetsPlugin):
+class MPDDjPlugin(BaseMPDPlugin):
     """The mpd_dj plugin.
 
     Start the plugin by calling `beet dj`.
@@ -28,45 +25,6 @@ class MPDDjPlugin(BeetsPlugin):
 
     def __init__(self, name=None):
         super().__init__(name)
-
-        self.mpd_config = self.init_mpd_config()
-        self.music_dir = beets.config["directory"].get(str)
-
-    def init_mpd_config(self) -> Subview:
-        mpd_config = beets.config["mpd"]
-
-        mpd_config["password"].redact = True
-        mpd_config.add(
-            {
-                "host": os.environ.get("MPD_HOST", "localhost"),
-                "port": int(os.environ.get("MPD_PORT", "6600")),
-                "password": "",
-            }
-        )
-
-        return mpd_config
-
-    async def mpd_client(self) -> MPDClient:
-        client = MPDClient()
-
-        await client.disconnect()
-
-        try:
-            await client.connect(
-                self.mpd_config["host"].get(),
-                self.mpd_config["port"].get(),
-            )
-        except Exception as exc:
-            raise UserError(f"MPD connection failed: {exc}") from exc
-
-        await client.password(self.mpd_config["password"].get())
-
-        try:
-            await client.status()
-        except Exception as exc:
-            raise UserError(f"MPD status error: {exc}") from exc
-
-        return client
 
     def commands(self) -> list[Subcommand]:
         cmd = Subcommand("dj", help="Auto-add songs to the MPD queue")
@@ -125,17 +83,12 @@ class MPDDjPlugin(BeetsPlugin):
         # Don't do anything if playlist is empty
         # (allows user to completely clear queue).
         if status["playlistlength"] == "0":
-            return
+            return None
 
         return itertools.islice(
             await client.playlist(),
             int(status.get("song", 0)),
         )
-
-        # return [
-        #     os.path.join(music_dir, item.replace("file: ", ""))
-        #     for item in upcoming_items
-        # ]
 
     def count_items(
         self,
