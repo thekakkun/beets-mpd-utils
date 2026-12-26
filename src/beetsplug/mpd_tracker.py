@@ -1,9 +1,7 @@
 """A Beets plugin to track MPD playback status."""
 
 import asyncio
-import logging
 import os
-import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
@@ -12,12 +10,10 @@ from typing import ClassVar, Literal, TypedDict, assert_never
 from beets import config
 from beets.dbcore import types
 from beets.dbcore.query import PathQuery
-from beets.library import Album, Library
+from beets.library import Library
 from beets.ui import Subcommand
 
 from beetsplug.mpd_utils import BaseMPDPlugin
-
-logger = logging.getLogger(__name__)
 
 
 class Song(TypedDict, total=False):
@@ -46,6 +42,141 @@ class PlaybackOutcome(Enum):
     PLAYED = auto()
     SKIPPED = auto()
     NEITHER = auto()
+
+
+class MPDTrackerPlugin(BaseMPDPlugin):
+    """The mpd_tracker plugin.
+
+    Start the plugin by calling `beet tracker`.
+    """
+
+    item_types: ClassVar[dict[str, types.Type]] = {
+        "play_count": types.INTEGER,
+        "skip_count": types.INTEGER,
+        "last_played": types.DATE,
+    }
+    album_types: ClassVar[dict[str, types.Type]] = {
+        "last_played": types.DATE,
+    }
+
+    def __init__(self):
+        super().__init__(name="mpd_tracker")
+        self.time_format = config["time_format"].as_str()
+
+        self.config.add(
+            {
+                "play_time": 240,
+                "play_percent": 0.5,
+                "skip_time": 20,
+                "skip_percent": 0,
+            }
+        )
+
+    def commands(self) -> list[Subcommand]:
+        cmd = Subcommand(
+            "tracker",
+            help="Log play count, skip count, and last played from MPD",
+        )
+        cmd.func = lambda lib, _opts, _args: asyncio.run(self.run(lib))
+
+        return [cmd]
+
+    async def run(self, lib: Library):
+        """Main plugin function. Connect to MPD, then start tracking songs."""
+
+        client = await self.mpd_client()
+
+        song: Song | None = (await client.currentsong()) or None
+        status: Status = await client.status()
+
+        if song:
+            tracker = PlaybackTracker(song, status)
+        else:
+            tracker = None
+
+        async for _ in client.idle(["player"]):
+            new_song: Song | None = (await client.currentsong()) or None
+            new_status: Status = await client.status()
+
+            if tracker is None:
+                continue
+
+            if new_song is None:
+                song_change = True
+            else:
+                song_change = tracker.handle_event(new_song, new_status)
+
+            if song_change:
+                playback_outcome = tracker.calculate_playback_outcome(
+                    self.config["play_time"].get(int),
+                    self.config["play_percent"].get(float),
+                    self.config["skip_time"].get(int),
+                    self.config["skip_percent"].get(float),
+                )
+
+                match playback_outcome:
+                    case PlaybackOutcome.PLAYED:
+                        self.set_played(lib, tracker.song)
+                    case PlaybackOutcome.SKIPPED:
+                        self.set_skipped(lib, tracker.song)
+                    case PlaybackOutcome.NEITHER:
+                        pass
+
+                if new_song:
+                    tracker = PlaybackTracker(new_song, new_status)
+
+    def set_played(self, lib: Library, song: Song):
+        """Increment the `play_count` flexible attribute for the item, and set `last_played`
+
+        In addition, if all songs in the album have been played at some point,
+        set the album's `last_played` flexible attribute as the oldest `last_played`
+        attribuite of the songs in the album.
+        """
+
+        query = PathQuery(
+            "path",
+            os.path.join(self.music_dir, song["file"]),
+        )
+        item = lib.items(query).get()
+
+        if not item:
+            self._log.error(f"Could not find song: {song['artist']} - {song['title']}")
+            return
+
+        # set song metadata
+        item["play_count"] = item.get("play_count", 0) + 1
+        now = datetime.now(UTC)
+        item["last_played"] = now
+        item.store()
+        self._log.info(
+            f"{item} played {item['play_count']} times at {now.strftime(self.time_format)}"
+        )
+
+        # set album metadata
+        album = item.get_album()
+        if album:
+            songs_last_played_at = [song.get("last_played") for song in album.items()]
+
+            if all(songs_last_played_at):
+                album["last_played"] = min(songs_last_played_at)
+                album.store(inherit=False)
+
+    def set_skipped(self, lib: Library, song: Song):
+        """Increment the `skip_count` flexible attribute for the item."""
+
+        query = PathQuery(
+            "path",
+            os.path.join(self.music_dir, song["file"]),
+        )
+        item = lib.items(query).get()
+
+        if not item:
+            self._log.error(f"Could not find song: {song['artist']} - {song['title']}")
+            return
+
+        item["skip_count"] = item.get("skip_count", 0) + 1
+        self._log.info(f"{item} skipped")
+        item.store()
 
 
 @dataclass
@@ -123,15 +254,14 @@ class PlaybackTracker:
 
     def handle_event(self, new_song: Song, new_status: Status) -> bool:
         event = self.get_event_type(new_song, new_status)
-        position = float(new_status["elapsed"])
 
         match event:
             case PlaybackEvent.PLAY | PlaybackEvent.SEEK:
-                self.history.play_from(position)
+                self.history.play_from(float(new_status["elapsed"]))
                 return False
 
             case PlaybackEvent.PAUSE:
-                self.history.play_to(position)
+                self.history.play_to(float(new_status["elapsed"]))
                 return False
 
             case PlaybackEvent.REPLAY | PlaybackEvent.PLAYLIST_END:
@@ -192,132 +322,3 @@ class PlaybackTracker:
         if time_listened < skip_threshold:
             return PlaybackOutcome.SKIPPED
         return PlaybackOutcome.NEITHER
-
-
-def _tmpl_album_last_played(album: Album) -> str:
-    time_format = config["time_format"].as_str()
-
-    songs_last_played_at = [song.get("last_played") for song in album.items()]
-
-    if all(songs_last_played_at):
-        return (
-            datetime.fromtimestamp(min(songs_last_played_at))
-            .astimezone()
-            .strftime(time_format)
-        )
-
-    return "null"
-
-
-class MPDTrackerPlugin(BaseMPDPlugin):
-    """The mpd_tracker plugin.
-
-    Start the plugin by calling `beet tracker`.
-    """
-
-    item_types: ClassVar[dict[str, types.Type]] = {
-        "play_count": types.INTEGER,
-        "skip_count": types.INTEGER,
-        "last_played": types.DATE,
-    }
-
-    def __init__(self, name=None):
-        super().__init__(name)
-
-        self.album_template_fields["last_played"] = _tmpl_album_last_played
-        self.config.add(
-            {
-                "play_time": 240,
-                "play_percent": 0.5,
-                "skip_time": 20,
-                "skip_percent": 0,
-            }
-        )
-
-    def commands(self) -> list[Subcommand]:
-        cmd = Subcommand(
-            "tracker",
-            help="Log play count, skip count, and last played from MPD",
-        )
-        cmd.func = lambda lib, _opts, _args: asyncio.run(self.run(lib))
-
-        return [cmd]
-
-    async def run(self, lib: Library):
-        """Main plugin function. Connect to MPD, then start tracking songs."""
-
-        client = await self.mpd_client()
-
-        song: Song = await client.currentsong()
-        status: Status = await client.status()
-        tracker = PlaybackTracker(song, status)
-
-        async for _ in client.idle(["player"]):
-            new_song: Song = await client.currentsong()
-            new_status: Status = await client.status()
-            song_change = tracker.handle_event(new_song, new_status)
-
-            if not song_change:
-                continue
-
-            playback_outcome = tracker.calculate_playback_outcome(
-                self.config["play_time"].get(int),
-                self.config["play_percent"].get(float),
-                self.config["skip_time"].get(int),
-                self.config["skip_percent"].get(float),
-            )
-
-            match playback_outcome:
-                case PlaybackOutcome.PLAYED:
-                    self.set_played(lib, tracker.song)
-                case PlaybackOutcome.SKIPPED:
-                    self.set_skipped(lib, tracker.song)
-                case PlaybackOutcome.NEITHER:
-                    pass
-
-            tracker = PlaybackTracker(new_song, new_status)
-
-    def set_played(self, lib: Library, song: Song):
-        """Increment the `play_count` flexible attribute for the item, and set `last_played`
-
-        In addition, if all songs in the album have been played at some point,
-        set the album's `last_played` flexible attribute as the oldest `last_played`
-        attribuite of the songs in the album.
-        """
-
-        query = PathQuery(
-            "path",
-            os.path.join(self.music_dir, song["file"]),
-        )
-        item = lib.items(query).get()
-
-        if not item:
-            logger.error(f"Could not find song: {song['artist']} - {song['title']}")
-            return
-
-        # set song metadata
-        item["play_count"] = item.get("play_count", 0) + 1
-        item["last_played"] = time.time()
-        item.store()
-        self._log.info(
-            "{} played {} times at {}",
-            item,
-            item["play_count"],
-        )
-
-    def set_skipped(self, lib: Library, song: Song):
-        """Increment the `skip_count` flexible attribute for the item."""
-
-        query = PathQuery(
-            "path",
-            os.path.join(self.music_dir, song["file"]),
-        )
-        item = lib.items(query).get()
-
-        if not item:
-            logger.error(f"Could not find song: {song['artist']} - {song['title']}")
-            return
-
-        item["skip_count"] = item.get("skip_count", 0) + 1
-        self._log.info("{} skipped", item)
-        item.store()

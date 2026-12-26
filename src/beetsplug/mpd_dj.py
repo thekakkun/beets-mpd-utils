@@ -22,8 +22,8 @@ class MPDDjPlugin(BaseMPDPlugin):
     Start the plugin by calling `beet dj`.
     """
 
-    def __init__(self, name=None):
-        super().__init__(name)
+    def __init__(self):
+        super().__init__(name="mpd_dj")
 
     def commands(self) -> list[Subcommand]:
         cmd = Subcommand("dj", help="Auto-add songs to the MPD queue")
@@ -53,9 +53,7 @@ class MPDDjPlugin(BaseMPDPlugin):
 
         client = await self.mpd_client()
 
-        # mpd_queue = await MPDQueue.initialize(lib, self._log)
-
-        async for _ in debounce(await client.idle(["playlist", "player"]), 0.5):
+        async for _ in debounce(client.idle(["playlist", "player"]), 0.5):
             upcoming_item_paths = await self.get_upcoming_item_paths(client)
             if upcoming_item_paths is None:
                 continue
@@ -63,6 +61,7 @@ class MPDDjPlugin(BaseMPDPlugin):
             upcoming_items = self.count_items(lib, opts, upcoming_item_paths)
 
             deficit = opts.items - len(upcoming_items)
+            print(deficit)
 
             if deficit <= 0:
                 continue
@@ -73,7 +72,6 @@ class MPDDjPlugin(BaseMPDPlugin):
 
     async def get_upcoming_item_paths(self, client: MPDClient) -> Iterator[str] | None:
         """Return a list of paths to the items upcoming in the queue."""
-
         # Turn off random mode, as we need to know what songs are upcoming
         await client.random(0)
 
@@ -87,6 +85,7 @@ class MPDDjPlugin(BaseMPDPlugin):
         return itertools.islice(
             await client.playlist(),
             int(status.get("song", 0)),
+            None,
         )
 
     def count_items(
