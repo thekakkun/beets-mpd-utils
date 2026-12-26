@@ -15,7 +15,7 @@ from beets.dbcore.query import PathQuery
 from beets.library import Album, Library
 from beets.ui import Subcommand
 
-from .base import BaseMPDPlugin
+from beetsplug.mpd_utils import BaseMPDPlugin
 
 logger = logging.getLogger(__name__)
 

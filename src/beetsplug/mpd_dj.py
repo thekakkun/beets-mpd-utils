@@ -13,8 +13,7 @@ from beets.library import Album, Item, Library
 from beets.ui import Subcommand, decargs
 from mpd.asyncio import MPDClient
 
-from .base import BaseMPDPlugin
-from .utils import debounce
+from beetsplug.mpd_utils import BaseMPDPlugin, debounce
 
 
 class MPDDjPlugin(BaseMPDPlugin):
