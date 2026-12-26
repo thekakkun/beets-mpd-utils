@@ -149,10 +149,10 @@ class MPDTrackerPlugin(BaseMPDPlugin):
         # set song metadata
         item["play_count"] = item.get("play_count", 0) + 1
         now = datetime.now(UTC)
-        item["last_played"] = now
+        item["last_played"] = now.timestamp()
         item.store()
         self._log.info(
-            f"{item} played {item['play_count']} times at {now.strftime(self.time_format)}"
+            f"{item} played at {now.astimezone().strftime(self.time_format)} ({item['play_count']} times)"
         )
 
         # set album metadata
@@ -178,7 +178,9 @@ class MPDTrackerPlugin(BaseMPDPlugin):
             return
 
         item["skip_count"] = item.get("skip_count", 0) + 1
-        self._log.info(f"{item} skipped")
+        self._log.info(
+            f"{item} skipped at {datetime.now(UTC).astimezone().strftime(self.time_format)}"
+        )
         item.store()
 
 
