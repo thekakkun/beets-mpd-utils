@@ -1,8 +1,9 @@
 import asyncio
-from typing import Any, AsyncIterable, AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator
+from typing import Any
 
 
-async def debounce[T](source: AsyncIterable[T], delay: int | float) -> AsyncIterator[T]:
+async def debounce[T](source: AsyncIterable[T], delay: float) -> AsyncIterator[T]:
     it = source.__aiter__()
     next_task: asyncio.Task[T] = asyncio.ensure_future(it.__anext__())
     timer_task: asyncio.Task[None] | None = None
