@@ -1,5 +1,7 @@
 """A Beets plugin to auto-add songs to the MPD queue."""
 
+from __future__ import annotations
+
 import asyncio
 import itertools
 import os

@@ -1,10 +1,13 @@
 """A Beets plugin to track MPD playback status."""
 
+from __future__ import annotations
+
 import asyncio
 import os
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from enum import Enum, auto
+from time import monotonic
 from typing import ClassVar, Literal, TypedDict, assert_never
 
 from beets import config
@@ -12,8 +15,9 @@ from beets.dbcore import types
 from beets.dbcore.query import PathQuery
 from beets.library import Library
 from beets.ui import Subcommand
+from mpd.asyncio import MPDClient
 
-from beetsplug.mpd_utils import BaseMPDPlugin
+from beetsplug.mpd_utils import BaseMPDPlugin, debounce
 
 
 class Song(TypedDict, total=False):
@@ -85,45 +89,44 @@ class MPDTrackerPlugin(BaseMPDPlugin):
         """Main plugin function. Connect to MPD, then start tracking songs."""
 
         client = await self.mpd_client()
+        _, _, tracker = await self.current_tracker(client)
 
-        song: Song | None = (await client.currentsong()) or None
-        status: Status = await client.status()
+        async for _ in debounce(client.idle(["player"]), 0.5):
+            song, status, next_tracker = await self.current_tracker(client)
 
-        if song:
-            tracker = PlaybackTracker(song, status)
-        else:
-            tracker = None
-
-        async for _ in client.idle(["player"]):
-            new_song: Song | None = (await client.currentsong()) or None
-            new_status: Status = await client.status()
-
-            if tracker is None:
+            if tracker and song and not tracker.handle_event(song, status):
                 continue
 
-            if new_song is None:
-                song_change = True
-            else:
-                song_change = tracker.handle_event(new_song, new_status)
+            if tracker:
+                self.record_outcome(lib, tracker)
 
-            if song_change:
-                playback_outcome = tracker.calculate_playback_outcome(
-                    self.config["play_time"].get(int),
-                    self.config["play_percent"].get(float),
-                    self.config["skip_time"].get(int),
-                    self.config["skip_percent"].get(float),
-                )
+            tracker = next_tracker
 
-                match playback_outcome:
-                    case PlaybackOutcome.PLAYED:
-                        self.set_played(lib, tracker.song)
-                    case PlaybackOutcome.SKIPPED:
-                        self.set_skipped(lib, tracker.song)
-                    case PlaybackOutcome.NEITHER:
-                        pass
+    async def current_tracker(
+        self,
+        client: MPDClient,
+    ) -> tuple[Song | None, Status, PlaybackTracker | None]:
+        song: Song | None = (await client.currentsong()) or None
+        status: Status = await client.status()
+        tracker = PlaybackTracker(song, status) if song else None
 
-                if new_song:
-                    tracker = PlaybackTracker(new_song, new_status)
+        return song, status, tracker
+
+    def record_outcome(self, lib: Library, tracker: PlaybackTracker) -> None:
+        outcome = tracker.calculate_playback_outcome(
+            self.config["play_time"].get(int),
+            self.config["play_percent"].get(float),
+            self.config["skip_time"].get(int),
+            self.config["skip_percent"].get(float),
+        )
+
+        match outcome:
+            case PlaybackOutcome.PLAYED:
+                self.set_played(lib, tracker.song)
+            case PlaybackOutcome.SKIPPED:
+                self.set_skipped(lib, tracker.song)
+            case PlaybackOutcome.NEITHER:
+                pass
 
     def set_played(self, lib: Library, song: Song):
         """Increment the `play_count` flexible attribute for the item, and set `last_played`
@@ -181,66 +184,37 @@ class MPDTrackerPlugin(BaseMPDPlugin):
 
 @dataclass
 class PlaybackHistory:
-    duration: float
-    history: list[tuple[float, float | None]] = field(init=False)
-    play_started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
-    expected_end: datetime = field(init=False)
+    def __init__(self, duration: float, position: float, playing: bool):
+        self.duration = duration
+        self.position = position
+        self.started_at = monotonic() if playing else None
+        self.segments: list[tuple[float, float]] = [(0.0, position)]
 
-    def __post_init__(self):
-        self.history = [(0, None)]
-        self.expected_end = datetime.now(UTC) + timedelta(seconds=self.duration)
+    def current_position(self) -> float:
+        if self.started_at is None:
+            return self.position
+        return min(self.position + monotonic() - self.started_at, self.duration)
 
-    def play_from(self, position: float):
-        start, end = self.history[-1]
+    def pause(self) -> None:
+        if self.started_at is not None:
+            end = self.current_position()
+            self.segments.append((self.position, end))
+            self.position, self.started_at = end, None
 
-        if end == None:
-            self.history[-1] = (
-                start,
-                start + (datetime.now(UTC) - self.play_started_at).total_seconds(),
-            )
-
-        self.play_started_at = datetime.now(UTC)
-        self.expected_end = datetime.now(UTC) + timedelta(
-            seconds=(self.duration - position)
-        )
-        self.history.append((position, None))
-
-    def play_to(self, position: float | None = None):
-        start, _ = self.history[-1]
-
-        if position is None:
-            position = (
-                start + (datetime.now(UTC) - self.play_started_at).total_seconds()
-            )
-
-        self.history[-1] = (start, position)
+    def play_from(self, position: float) -> None:
+        self.pause()
+        self.position, self.started_at = position, monotonic()
 
     def get_playtime(self) -> float:
-        if not self.history:
-            return 0
+        segments = list(self.segments)
+        if self.started_at is not None:
+            segments.append((self.position, self.current_position()))
 
-        history = sorted(self.history, key=lambda x: x[0])
-
-        play_time: float = 0
-        current_start, current_end = history[0]
-
-        if current_end is None:
-            return 0
-
-        for start, end in history[1:]:
-            if end is None:
-                end = start
-
-            if start <= current_end:
-                current_end = max(current_end, end)
-            else:
-                play_time += current_end - current_start
-                current_start = start
-                current_end = end
-
-        play_time += current_end - current_start
-
-        return play_time
+        total = covered_to = 0.0
+        for start, end in sorted(segments):
+            total += max(0.0, end - max(start, covered_to))
+            covered_to = max(covered_to, end)
+        return total
 
 
 @dataclass
@@ -250,28 +224,32 @@ class PlaybackTracker:
     history: PlaybackHistory = field(init=False)
 
     def __post_init__(self):
-        self.history = PlaybackHistory(float(self.song["duration"]))
+        self.history = PlaybackHistory(
+            float(self.song["duration"]),
+            float(self.status.get("elapsed", 0)),
+            self.status["state"] == "play",
+        )
 
     def handle_event(self, new_song: Song, new_status: Status) -> bool:
         event = self.get_event_type(new_song, new_status)
+        self.status = new_status
 
         match event:
             case PlaybackEvent.PLAY | PlaybackEvent.SEEK:
                 self.history.play_from(float(new_status["elapsed"]))
                 return False
-
             case PlaybackEvent.PAUSE:
-                self.history.play_to(float(new_status["elapsed"]))
+                self.history.pause()
+                self.history.position = float(new_status["elapsed"])
                 return False
-
-            case PlaybackEvent.REPLAY | PlaybackEvent.PLAYLIST_END:
-                self.history.play_to(float(self.song["duration"]))
+            case (
+                PlaybackEvent.REPLAY
+                | PlaybackEvent.PLAYLIST_END
+                | PlaybackEvent.NEW_SONG
+                | PlaybackEvent.STOP
+            ):
+                self.history.pause()
                 return True
-
-            case PlaybackEvent.NEW_SONG | PlaybackEvent.STOP:
-                self.history.play_to()
-                return True
-
             case _ as unreachable:
                 assert_never(unreachable)
 
@@ -281,13 +259,11 @@ class PlaybackTracker:
                 return PlaybackEvent.STOP
             return PlaybackEvent.NEW_SONG
 
-        near_song_end = abs(datetime.now(UTC) - self.history.expected_end) < timedelta(
-            seconds=1
-        )
+        near_song_end = self.history.duration - self.history.current_position() < 1
 
         match new_status.get("state"):
             case "play" if self.status["state"] == "play":
-                if near_song_end:
+                if near_song_end and float(new_status["elapsed"]) < 1:
                     return PlaybackEvent.REPLAY
                 return PlaybackEvent.SEEK
 
